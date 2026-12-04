@@ -28,7 +28,7 @@ const SAUCES = {
         color: '#EAB308',
         colorRgb: '234, 179, 8',
         image: '/sosevi/congo.webp',
-        heat: 4,
+        heat: 3,
         bestWith: 'tacos, piletinu, pizzu, testeninu, grilovano povrće.',
         price: 800
     },
@@ -40,7 +40,7 @@ const SAUCES = {
         color: '#EA580C',
         colorRgb: '234, 88, 12',
         image: '/sosevi/bafalo.webp',
-        heat: 3,
+        heat: 2,
         bestWith: 'pileća krilca, burger, onion rings, pržene krompiriće, sendviče.',
         price: 850
     },
@@ -52,7 +52,7 @@ const SAUCES = {
         color: '#DC2626',
         colorRgb: '220, 38, 38',
         image: '/sosevi/trio.webp',
-        heat: 5,
+        heat: 0, // klijent: Trio paket bez vatrica (red „Ljutina" se ne prikazuje)
         bestWith: 'bukvalno sve. Od doručka do večere, od roštilja do pizze.',
         price: 1990,
         oldPrice: 2400
@@ -225,24 +225,26 @@ export default function Sauces({ onSauceChange }: SaucesProps) {
                         </p>
 
                         <div className={`order-5 md:order-4 grid grid-cols-2 gap-4 md:gap-8 md:mb-12 border-t border-white/10 pt-6 md:pt-8 reveal-hidden ${isVisible ? 'reveal-up stagger-5' : ''}`}>
-                            <div>
-                                <span className="block text-xs font-bold text-gray-500 uppercase tracking-widest mb-2">Ljutina</span>
-                                <div className="flex gap-1">
-                                    {Array.from({ length: 5 }).map((_, i) => (
-                                        <LucideFlame
-                                            key={i}
-                                            size={18}
-                                            fill={i < sauce.heat ? sauce.color : "none"}
-                                            className={`transition-all duration-300 ${i < sauce.heat ? "scale-100" : "text-gray-800 scale-90"}`}
-                                            style={{
-                                                color: i < sauce.heat ? sauce.color : undefined,
-                                                transitionDelay: `${i * 80}ms`
-                                            }}
-                                        />
-                                    ))}
+                            {sauce.heat > 0 && (
+                                <div>
+                                    <span className="block text-xs font-bold text-gray-500 uppercase tracking-widest mb-2">Ljutina</span>
+                                    <div className="flex gap-1">
+                                        {Array.from({ length: 5 }).map((_, i) => (
+                                            <LucideFlame
+                                                key={i}
+                                                size={18}
+                                                fill={i < sauce.heat ? sauce.color : "none"}
+                                                className={`transition-all duration-300 ${i < sauce.heat ? "scale-100" : "text-gray-800 scale-90"}`}
+                                                style={{
+                                                    color: i < sauce.heat ? sauce.color : undefined,
+                                                    transitionDelay: `${i * 80}ms`
+                                                }}
+                                            />
+                                        ))}
+                                    </div>
                                 </div>
-                            </div>
-                            <div>
+                            )}
+                            <div className={sauce.heat > 0 ? undefined : 'col-span-2'}>
                                 <span className="block text-xs font-bold text-gray-500 uppercase tracking-widest mb-2">Najbolje uz</span>
                                 <span className="text-white text-sm md:text-base">{sauce.bestWith}</span>
                             </div>
