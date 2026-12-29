@@ -214,9 +214,13 @@ ALTER TABLE orders
 
 -- 12. LAGER BOČICA I AUTOMATSKO ODUZIMANJE PRI SLANJU
 -- ============================================================
--- Količina fizičkih bočica na stanju (smokisa, congo, bafalo); trio se računa kao min(smokisa, congo, bafalo).
+-- Zajednički lager praznih bočica (sve vrste sosa idu u istu bočicu od 120 ml): red product_id = 'bocice'.
 ALTER TABLE product_stock
   ADD COLUMN IF NOT EXISTS quantity INTEGER NOT NULL DEFAULT 0;
+
+INSERT INTO product_stock (product_id, in_stock, quantity)
+VALUES ('bocice', TRUE, 0)
+ON CONFLICT (product_id) DO NOTHING;
 
 -- Kad su bočice za porudžbinu skinute sa lagera (sprečava duplo oduzimanje između shipped i delivered).
 ALTER TABLE orders
@@ -228,7 +232,7 @@ SET stock_deducted_at = COALESCE(updated_at, created_at, NOW())
 WHERE status IN ('shipped', 'delivered')
   AND stock_deducted_at IS NULL;
 
--- Atomska promena statusa porudžbine + razduživanje/vraćanje bočica sa lagera.
+-- Atomska promena statusa porudžbine + razduživanje/vraćanje bočica sa zajedničkog lagera.
 CREATE OR REPLACE FUNCTION update_order_status_with_stock(
   p_order_id UUID,
   p_new_status TEXT
@@ -241,11 +245,10 @@ AS $$
 DECLARE
   v_old_status TEXT;
   v_deducted_at TIMESTAMPTZ;
-  v_smokisa INTEGER := 0;
-  v_congo INTEGER := 0;
-  v_bafalo INTEGER := 0;
+  v_bottles INTEGER := 0;
   v_stock_action TEXT := 'none';
   v_new_deducted_at TIMESTAMPTZ;
+  v_remaining INTEGER := 0;
 BEGIN
   IF NOT is_admin() THEN
     RAISE EXCEPTION 'Unauthorized';
@@ -265,54 +268,39 @@ BEGIN
     RAISE EXCEPTION 'Order not found';
   END IF;
 
-  -- Izračunaj koliko fizičkih bočica troši porudžbina (Trio = po 1 od sva tri sosa)
-  SELECT
-    COALESCE(SUM(CASE WHEN product_id IN ('smokisa', 'trio') THEN quantity ELSE 0 END), 0),
-    COALESCE(SUM(CASE WHEN product_id IN ('congo', 'trio') THEN quantity ELSE 0 END), 0),
-    COALESCE(SUM(CASE WHEN product_id IN ('bafalo', 'trio') THEN quantity ELSE 0 END), 0)
-  INTO v_smokisa, v_congo, v_bafalo
+  -- Ukupan broj bočica u porudžbini (Trio Paket = 3 bočice, pojedinačni sos = 1 bočica)
+  SELECT COALESCE(SUM(CASE WHEN product_id = 'trio' THEN quantity * 3 ELSE quantity END), 0)
+  INTO v_bottles
   FROM order_items
   WHERE order_id = p_order_id;
 
   v_new_deducted_at := v_deducted_at;
 
+  INSERT INTO product_stock (product_id, in_stock, quantity)
+  VALUES ('bocice', TRUE, 0)
+  ON CONFLICT (product_id) DO NOTHING;
+
   -- Slanje/isporuka porudžbine koja još nije skinuta sa lagera -> oduzmi bočice
   IF p_new_status IN ('shipped', 'delivered') AND v_deducted_at IS NULL THEN
-    INSERT INTO product_stock (product_id, in_stock, quantity) VALUES
-      ('smokisa', TRUE, 0), ('congo', TRUE, 0), ('bafalo', TRUE, 0)
-    ON CONFLICT (product_id) DO NOTHING;
-
-    IF v_smokisa > 0 THEN
-      UPDATE product_stock SET quantity = quantity - v_smokisa WHERE product_id = 'smokisa';
-    END IF;
-    IF v_congo > 0 THEN
-      UPDATE product_stock SET quantity = quantity - v_congo WHERE product_id = 'congo';
-    END IF;
-    IF v_bafalo > 0 THEN
-      UPDATE product_stock SET quantity = quantity - v_bafalo WHERE product_id = 'bafalo';
-    END IF;
+    UPDATE product_stock
+    SET quantity = quantity - v_bottles
+    WHERE product_id = 'bocice'
+    RETURNING quantity INTO v_remaining;
 
     v_new_deducted_at := NOW();
     v_stock_action := 'deducted';
 
   -- Vraćanje na pending/confirmed ili otkazivanje nakon što je bilo skinuto -> vrati bočice
   ELSIF p_new_status IN ('pending', 'confirmed', 'cancelled') AND v_deducted_at IS NOT NULL THEN
-    INSERT INTO product_stock (product_id, in_stock, quantity) VALUES
-      ('smokisa', TRUE, 0), ('congo', TRUE, 0), ('bafalo', TRUE, 0)
-    ON CONFLICT (product_id) DO NOTHING;
-
-    IF v_smokisa > 0 THEN
-      UPDATE product_stock SET quantity = quantity + v_smokisa WHERE product_id = 'smokisa';
-    END IF;
-    IF v_congo > 0 THEN
-      UPDATE product_stock SET quantity = quantity + v_congo WHERE product_id = 'congo';
-    END IF;
-    IF v_bafalo > 0 THEN
-      UPDATE product_stock SET quantity = quantity + v_bafalo WHERE product_id = 'bafalo';
-    END IF;
+    UPDATE product_stock
+    SET quantity = quantity + v_bottles
+    WHERE product_id = 'bocice'
+    RETURNING quantity INTO v_remaining;
 
     v_new_deducted_at := NULL;
     v_stock_action := 'restored';
+  ELSE
+    SELECT quantity INTO v_remaining FROM product_stock WHERE product_id = 'bocice';
   END IF;
 
   UPDATE orders
@@ -325,18 +313,15 @@ BEGIN
     'status', p_new_status,
     'stock_deducted_at', v_new_deducted_at,
     'stock_action', v_stock_action,
-    'bottles', jsonb_build_object(
-      'smokisa', v_smokisa,
-      'congo', v_congo,
-      'bafalo', v_bafalo
-    )
+    'bottles', v_bottles,
+    'remaining', v_remaining
   );
 END;
 $$;
 
 GRANT EXECUTE ON FUNCTION update_order_status_with_stock(UUID, TEXT) TO authenticated;
 
--- Atomsko dodavanje ili oduzimanje bočica (npr. nova šarža +50).
+-- Atomsko dodavanje ili oduzimanje bočica sa zajedničkog lagera (npr. nova tura +200).
 CREATE OR REPLACE FUNCTION adjust_product_stock(
   p_product_id TEXT,
   p_delta INTEGER
@@ -353,7 +338,7 @@ BEGIN
     RAISE EXCEPTION 'Unauthorized';
   END IF;
 
-  IF p_product_id NOT IN ('smokisa', 'congo', 'bafalo') THEN
+  IF p_product_id NOT IN ('bocice', 'smokisa', 'congo', 'bafalo') THEN
     RAISE EXCEPTION 'Invalid product_id: %', p_product_id;
   END IF;
 
