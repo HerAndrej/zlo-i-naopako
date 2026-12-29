@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
 import { PRODUCTS } from '@/lib/products';
@@ -19,6 +19,10 @@ import {
     Phone,
     Clock,
     Loader2,
+    Plus,
+    Minus,
+    Check,
+    Boxes,
 } from 'lucide-react';
 
 interface OrderItem {
@@ -39,6 +43,7 @@ interface Order {
     status: string;
     created_at: string;
     updated_at: string;
+    stock_deducted_at: string | null;
     utm_source: string | null;
     utm_medium: string | null;
     utm_campaign: string | null;
@@ -47,6 +52,42 @@ interface Order {
     referrer: string | null;
     landing_at: string | null;
     items: OrderItem[];
+}
+
+type BottleId = 'smokisa' | 'congo' | 'bafalo';
+const BOTTLE_IDS: BottleId[] = ['smokisa', 'congo', 'bafalo'];
+const BOTTLE_LABELS: Record<BottleId, string> = {
+    smokisa: 'Smokiša',
+    congo: 'Čongo',
+    bafalo: 'Bafalo',
+};
+
+interface BottleCounts {
+    smokisa: number;
+    congo: number;
+    bafalo: number;
+}
+
+// Razlaže stavke porudžbine na fizičke bočice (Trio Paket = po 1 od svakog sosa)
+function orderBottles(items: OrderItem[]): BottleCounts {
+    const counts: BottleCounts = { smokisa: 0, congo: 0, bafalo: 0 };
+    for (const item of items) {
+        if (item.product_id === 'trio') {
+            counts.smokisa += item.quantity;
+            counts.congo += item.quantity;
+            counts.bafalo += item.quantity;
+        } else if (item.product_id === 'smokisa' || item.product_id === 'congo' || item.product_id === 'bafalo') {
+            counts[item.product_id] += item.quantity;
+        }
+    }
+    return counts;
+}
+
+function formatBottleDelta(bottles: BottleCounts, sign: '-' | '+' | '×'): string {
+    return BOTTLE_IDS
+        .filter(id => bottles[id] > 0)
+        .map(id => `${BOTTLE_LABELS[id]} ${sign}${bottles[id]}`)
+        .join(', ');
 }
 
 // Odakle je kupac došao; null za porudžbine pre 01.11.2026, kad se izvor nije beležio
@@ -78,15 +119,34 @@ export default function AdminDashboard() {
     const [searchQuery, setSearchQuery] = useState('');
     const [expandedOrder, setExpandedOrder] = useState<string | null>(null);
     const [updatingStatus, setUpdatingStatus] = useState<string | null>(null);
-    // product_id -> na stanju; proizvod bez reda u bazi je na stanju
+
+    // product_id -> na stanju na sajtu; proizvod bez reda u bazi je na stanju
     const [stock, setStock] = useState<Record<string, boolean>>({});
+    // tačan broj fizičkih bočica na lageru za smokisa, congo, bafalo
+    const [quantities, setQuantities] = useState<BottleCounts>({ smokisa: 0, congo: 0, bafalo: 0 });
+    // vrednosti u poljima za unos tačnog stanja
+    const [qtyDrafts, setQtyDrafts] = useState<Record<BottleId, string>>({ smokisa: '0', congo: '0', bafalo: '0' });
+    // vrednosti u poljima za brzo dodavanje nove šarže
+    const [batchInputs, setBatchInputs] = useState<Record<BottleId, string>>({ smokisa: '', congo: '', bafalo: '' });
     const [updatingStock, setUpdatingStock] = useState<string | null>(null);
+    const [savingQty, setSavingQty] = useState<BottleId | null>(null);
     const [stockError, setStockError] = useState('');
+    const [notice, setNotice] = useState('');
+
+    const showNotice = useCallback((msg: string) => {
+        setNotice(msg);
+    }, []);
+
+    useEffect(() => {
+        if (!notice) return;
+        const timer = setTimeout(() => setNotice(''), 5000);
+        return () => clearTimeout(timer);
+    }, [notice]);
 
     const fetchStock = useCallback(async () => {
         const { data, error } = await supabase
             .from('product_stock')
-            .select('product_id, in_stock');
+            .select('product_id, in_stock, quantity');
 
         if (error) {
             console.error('Failed to fetch stock:', error);
@@ -96,13 +156,26 @@ export default function AdminDashboard() {
 
         setStockError('');
         setStock(Object.fromEntries((data || []).map(row => [row.product_id, row.in_stock])));
+
+        const nextQty: BottleCounts = { smokisa: 0, congo: 0, bafalo: 0 };
+        for (const row of data || []) {
+            if (row.product_id === 'smokisa' || row.product_id === 'congo' || row.product_id === 'bafalo') {
+                const pid: BottleId = row.product_id;
+                nextQty[pid] = typeof row.quantity === 'number' ? row.quantity : 0;
+            }
+        }
+        setQuantities(nextQty);
+        setQtyDrafts({
+            smokisa: String(nextQty.smokisa),
+            congo: String(nextQty.congo),
+            bafalo: String(nextQty.bafalo),
+        });
     }, []);
 
     const fetchOrders = useCallback(async (showRefresh = false) => {
         if (showRefresh) setRefreshing(true);
 
         try {
-            // Fetch orders
             const { data: ordersData, error: ordersError } = await supabase
                 .from('orders')
                 .select('*')
@@ -110,14 +183,12 @@ export default function AdminDashboard() {
 
             if (ordersError) throw ordersError;
 
-            // Fetch all order items
             const { data: itemsData, error: itemsError } = await supabase
                 .from('order_items')
                 .select('*');
 
             if (itemsError) throw itemsError;
 
-            // Combine orders with their items
             const ordersWithItems: Order[] = (ordersData || []).map(order => ({
                 ...order,
                 items: (itemsData || [])
@@ -165,26 +236,117 @@ export default function AdminDashboard() {
         }
     };
 
+    // Čuva tačan broj bočica (npr. posle popisa)
+    const handleSaveExactQuantity = async (productId: BottleId) => {
+        const parsed = parseInt(qtyDrafts[productId], 10);
+        if (Number.isNaN(parsed)) {
+            setStockError('Unesi ceo broj bočica.');
+            return;
+        }
+        setSavingQty(productId);
+        setStockError('');
+        try {
+            const { error } = await supabase
+                .from('product_stock')
+                .upsert(
+                    {
+                        product_id: productId,
+                        in_stock: stock[productId] ?? true,
+                        quantity: parsed,
+                    },
+                    { onConflict: 'product_id' }
+                );
+
+            if (error) throw error;
+
+            setQuantities(prev => ({ ...prev, [productId]: parsed }));
+            setQtyDrafts(prev => ({ ...prev, [productId]: String(parsed) }));
+            showNotice(`${BOTTLE_LABELS[productId]}: postavljeno tačno stanje na ${parsed} kom.`);
+        } catch (err) {
+            console.error('Failed to save quantity:', err);
+            setStockError('Količina nije sačuvana. Pokušaj ponovo.');
+        } finally {
+            setSavingQty(null);
+        }
+    };
+
+    // Dodaje novu šaržu na postojeće stanje (atomski kroz RPC)
+    const handleAddBatch = async (productId: BottleId) => {
+        const delta = parseInt(batchInputs[productId], 10);
+        if (Number.isNaN(delta) || delta === 0) {
+            setStockError('Unesi koliko bočica dodaješ (npr. 30).');
+            return;
+        }
+        setSavingQty(productId);
+        setStockError('');
+        try {
+            const { data, error } = await supabase.rpc('adjust_product_stock', {
+                p_product_id: productId,
+                p_delta: delta,
+            });
+
+            if (error) throw error;
+
+            const newQty = typeof data === 'number' ? data : quantities[productId] + delta;
+            setQuantities(prev => ({ ...prev, [productId]: newQty }));
+            setQtyDrafts(prev => ({ ...prev, [productId]: String(newQty) }));
+            setBatchInputs(prev => ({ ...prev, [productId]: '' }));
+            const znak = delta > 0 ? `+${delta}` : String(delta);
+            showNotice(`${BOTTLE_LABELS[productId]}: ${znak} kom (sada na stanju: ${newQty} kom).`);
+        } catch (err) {
+            console.error('Failed to adjust stock:', err);
+            setStockError('Dodavanje bočica nije uspelo. Pokušaj ponovo.');
+        } finally {
+            setSavingQty(null);
+        }
+    };
+
     const handleLogout = async () => {
         await supabase.auth.signOut();
         router.push('/admin/login');
     };
 
+    // Promena statusa porudžbine + automatsko skidanje/vraćanje bočica sa lagera
     const handleStatusUpdate = async (orderId: string, newStatus: string) => {
         setUpdatingStatus(orderId);
+        setStockError('');
         try {
-            const { error } = await supabase
-                .from('orders')
-                .update({ status: newStatus })
-                .eq('id', orderId);
+            const { data, error } = await supabase.rpc('update_order_status_with_stock', {
+                p_order_id: orderId,
+                p_new_status: newStatus,
+            });
 
             if (error) throw error;
 
+            const result = data as {
+                status: string;
+                stock_deducted_at: string | null;
+                stock_action: 'deducted' | 'restored' | 'none';
+                bottles: BottleCounts;
+            };
+
             setOrders(prev =>
-                prev.map(o => o.id === orderId ? { ...o, status: newStatus } : o)
+                prev.map(o =>
+                    o.id === orderId
+                        ? { ...o, status: result.status, stock_deducted_at: result.stock_deducted_at }
+                        : o
+                )
             );
+
+            if (result.stock_action !== 'none') {
+                await fetchStock();
+                const label = STATUS_CONFIG[newStatus]?.label || newStatus;
+                if (result.stock_action === 'deducted') {
+                    const txt = formatBottleDelta(result.bottles, '-');
+                    showNotice(`${label} · skinuto sa lagera: ${txt || '0 bočica'}`);
+                } else if (result.stock_action === 'restored') {
+                    const txt = formatBottleDelta(result.bottles, '+');
+                    showNotice(`${label} · vraćeno na lager: ${txt || '0 bočica'}`);
+                }
+            }
         } catch (err) {
             console.error('Failed to update status:', err);
+            setStockError('Status porudžbine nije sačuvan. Pokušaj ponovo.');
         } finally {
             setUpdatingStatus(null);
         }
@@ -201,6 +363,27 @@ export default function AdminDashboard() {
             minute: '2-digit',
         });
     };
+
+    // Koliko bočica trenutno čeka pakovanje i slanje (pending + confirmed, koje još nisu skinute)
+    const pendingBottles = useMemo(() => {
+        const total: BottleCounts = { smokisa: 0, congo: 0, bafalo: 0 };
+        for (const o of orders) {
+            if ((o.status === 'pending' || o.status === 'confirmed') && !o.stock_deducted_at) {
+                const b = orderBottles(o.items);
+                total.smokisa += b.smokisa;
+                total.congo += b.congo;
+                total.bafalo += b.bafalo;
+            }
+        }
+        return total;
+    }, [orders]);
+
+    const totalBottlesInStock = quantities.smokisa + quantities.congo + quantities.bafalo;
+    const totalPendingBottles = pendingBottles.smokisa + pendingBottles.congo + pendingBottles.bafalo;
+    const possibleTrios = Math.max(0, Math.min(quantities.smokisa, quantities.congo, quantities.bafalo));
+    const limitingBottle = BOTTLE_IDS.reduce((minId, id) =>
+        quantities[id] < quantities[minId] ? id : minId
+    , 'smokisa' as BottleId);
 
     // Filtrirane narudžbine
     const filteredOrders = orders.filter(order => {
@@ -261,6 +444,22 @@ export default function AdminDashboard() {
             </header>
 
             <div className="max-w-7xl mx-auto px-4 md:px-8 py-8">
+                {/* Toast obaveštenje za lager / status */}
+                {notice && (
+                    <div className="mb-6 bg-green-500/10 border border-green-500/30 text-green-300 rounded-xl px-4 py-3 text-sm flex items-center justify-between gap-3">
+                        <span className="flex items-center gap-2">
+                            <Check size={16} className="shrink-0 text-green-400" />
+                            {notice}
+                        </span>
+                        <button
+                            onClick={() => setNotice('')}
+                            className="text-xs text-green-400/70 hover:text-green-200"
+                        >
+                            Zatvori
+                        </button>
+                    </div>
+                )}
+
                 {/* Stats Cards */}
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
                     <div className="bg-white/[0.03] border border-white/10 rounded-2xl p-5 hover:border-white/20 transition-colors">
@@ -305,45 +504,215 @@ export default function AdminDashboard() {
                     </div>
                 </div>
 
-                {/* Stanje proizvoda */}
+                {/* Lager bočica i stanje proizvoda */}
                 <div className="mb-8">
-                    <h2 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-3">Stanje proizvoda</h2>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                        <div className="flex items-center gap-2">
+                            <Boxes size={15} className="text-primary" />
+                            <h2 className="text-xs font-bold text-gray-400 uppercase tracking-wider">
+                                Lager bočica i stanje na sajtu
+                            </h2>
+                        </div>
+                        <div className="flex items-center gap-3 text-xs text-gray-400">
+                            <span>
+                                Ukupno na stanju: <strong className="text-white">{totalBottlesInStock} kom</strong>
+                            </span>
+                            {totalPendingBottles > 0 && (
+                                <span className="text-yellow-400">
+                                    · Čeka slanje: <strong>{totalPendingBottles} kom</strong>
+                                </span>
+                            )}
+                        </div>
+                    </div>
+
                     {stockError && (
                         <p className="mb-3 text-sm text-red-400">{stockError}</p>
                     )}
+
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                         {PRODUCTS.map(product => {
                             const inStock = stock[product.id] ?? true;
                             const isUpdating = updatingStock === product.id;
+                            const isBottle = product.id === 'smokisa' || product.id === 'congo' || product.id === 'bafalo';
+
+                            if (!isBottle) {
+                                // Trio Paket kartica: automatski prikaz koliko kompleta može da se spakuje
+                                return (
+                                    <div
+                                        key={product.id}
+                                        className="bg-white/[0.03] border border-white/10 rounded-2xl p-4 flex flex-col justify-between gap-4"
+                                    >
+                                        <div className="flex items-center gap-3">
+                                            <div className="w-12 h-12 shrink-0 rounded-lg bg-black/50 flex items-center justify-center p-1">
+                                                <img src={product.image} alt={product.name} className={`h-full w-auto object-contain ${inStock ? '' : 'opacity-40 grayscale'}`} />
+                                            </div>
+                                            <div className="flex-1 min-w-0">
+                                                <p className="font-bold text-sm truncate">{product.name}</p>
+                                                <p className={`text-xs ${inStock ? 'text-green-400' : 'text-amber-400'}`}>
+                                                    {inStock ? 'Na stanju' : 'Pravi se · rok 7 dana'}
+                                                </p>
+                                            </div>
+                                            <button
+                                                onClick={() => handleStockToggle(product.id)}
+                                                disabled={isUpdating}
+                                                role="switch"
+                                                aria-checked={inStock}
+                                                aria-label={`${product.name}: ${inStock ? 'na stanju' : 'nema na stanju'}`}
+                                                className={`relative w-11 h-6 shrink-0 rounded-full transition-colors disabled:opacity-50 ${inStock ? 'bg-green-500' : 'bg-white/10'}`}
+                                            >
+                                                {isUpdating ? (
+                                                    <Loader2 size={14} className="absolute inset-0 m-auto animate-spin text-white" />
+                                                ) : (
+                                                    <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white transition-transform ${inStock ? 'translate-x-5' : ''}`} />
+                                                )}
+                                            </button>
+                                        </div>
+
+                                        <div className="border-t border-white/5 pt-3 space-y-2">
+                                            <div className="flex items-baseline justify-between">
+                                                <span className="text-xs text-gray-500 uppercase tracking-wider font-bold">Moguće paketa</span>
+                                                <span className={`text-2xl font-black ${possibleTrios > 10 ? 'text-green-400' : possibleTrios > 0 ? 'text-amber-400' : 'text-red-400'}`}>
+                                                    {possibleTrios}
+                                                </span>
+                                            </div>
+                                            <p className="text-xs text-gray-500 leading-relaxed">
+                                                1 Trio skida po 1 Smokišu, Čongo i Bafalo kad označiš <strong className="text-gray-300">Poslata</strong>.
+                                            </p>
+                                            <p className="text-xs text-gray-400">
+                                                Ograničava: <span className="text-white font-semibold">{BOTTLE_LABELS[limitingBottle]}</span> ({quantities[limitingBottle]} kom)
+                                            </p>
+                                        </div>
+                                    </div>
+                                );
+                            }
+
+                            const bottleId = product.id as BottleId;
+                            const qty = quantities[bottleId];
+                            const draft = qtyDrafts[bottleId];
+                            const parsedDraft = parseInt(draft, 10);
+                            const isDirty = !Number.isNaN(parsedDraft) && parsedDraft !== qty;
+                            const isSaving = savingQty === bottleId;
+                            const waiting = pendingBottles[bottleId];
+                            const qtyColor = qty > 15 ? 'text-green-400' : qty > 0 ? 'text-amber-400' : 'text-red-400';
 
                             return (
                                 <div
                                     key={product.id}
-                                    className="bg-white/[0.03] border border-white/10 rounded-2xl p-3 flex items-center gap-3"
+                                    className="bg-white/[0.03] border border-white/10 rounded-2xl p-4 flex flex-col justify-between gap-3"
                                 >
-                                    <div className="w-12 h-12 shrink-0 rounded-lg bg-black/50 flex items-center justify-center p-1">
-                                        <img src={product.image} alt={product.name} className={`h-full w-auto object-contain ${inStock ? '' : 'opacity-40 grayscale'}`} />
+                                    {/* Zaglavlje kartice + prekidač za sajt */}
+                                    <div className="flex items-center gap-3">
+                                        <div className="w-12 h-12 shrink-0 rounded-lg bg-black/50 flex items-center justify-center p-1">
+                                            <img src={product.image} alt={product.name} className={`h-full w-auto object-contain ${inStock ? '' : 'opacity-40 grayscale'}`} />
+                                        </div>
+                                        <div className="flex-1 min-w-0">
+                                            <p className="font-bold text-sm truncate">{product.name}</p>
+                                            <p className={`text-xs ${inStock ? 'text-green-400' : 'text-amber-400'}`}>
+                                                {inStock ? 'Na stanju' : 'Pravi se · rok 7 dana'}
+                                            </p>
+                                        </div>
+                                        <button
+                                            onClick={() => handleStockToggle(product.id)}
+                                            disabled={isUpdating}
+                                            role="switch"
+                                            aria-checked={inStock}
+                                            aria-label={`${product.name}: ${inStock ? 'na stanju' : 'nema na stanju'}`}
+                                            className={`relative w-11 h-6 shrink-0 rounded-full transition-colors disabled:opacity-50 ${inStock ? 'bg-green-500' : 'bg-white/10'}`}
+                                        >
+                                            {isUpdating ? (
+                                                <Loader2 size={14} className="absolute inset-0 m-auto animate-spin text-white" />
+                                            ) : (
+                                                <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white transition-transform ${inStock ? 'translate-x-5' : ''}`} />
+                                            )}
+                                        </button>
                                     </div>
-                                    <div className="flex-1 min-w-0">
-                                        <p className="font-bold text-sm truncate">{product.name}</p>
-                                        <p className={`text-xs ${inStock ? 'text-green-400' : 'text-amber-400'}`}>
-                                            {inStock ? 'Na stanju' : 'Pravi se · rok 7 dana'}
-                                        </p>
-                                    </div>
-                                    <button
-                                        onClick={() => handleStockToggle(product.id)}
-                                        disabled={isUpdating}
-                                        role="switch"
-                                        aria-checked={inStock}
-                                        aria-label={`${product.name}: ${inStock ? 'na stanju' : 'nema na stanju'}`}
-                                        className={`relative w-11 h-6 shrink-0 rounded-full transition-colors disabled:opacity-50 ${inStock ? 'bg-green-500' : 'bg-white/10'}`}
-                                    >
-                                        {isUpdating ? (
-                                            <Loader2 size={14} className="absolute inset-0 m-auto animate-spin text-white" />
-                                        ) : (
-                                            <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white transition-transform ${inStock ? 'translate-x-5' : ''}`} />
+
+                                    {/* Trenutna količina + čeka slanje */}
+                                    <div className="border-t border-white/5 pt-3 flex items-baseline justify-between gap-2">
+                                        <div>
+                                            <span className={`text-2xl font-black ${qtyColor}`}>{qty}</span>
+                                            <span className="text-xs text-gray-500 ml-1.5">bočica</span>
+                                        </div>
+                                        {waiting > 0 && (
+                                            <span className="text-xs text-yellow-400 bg-yellow-400/10 border border-yellow-400/20 px-2 py-0.5 rounded-full">
+                                                Čeka: {waiting}
+                                            </span>
                                         )}
-                                    </button>
+                                    </div>
+
+                                    {/* Postavi tačnu količinu */}
+                                    <div className="flex items-center gap-1.5">
+                                        <button
+                                            type="button"
+                                            disabled={isSaving}
+                                            onClick={() => {
+                                                const cur = Number.isNaN(parsedDraft) ? qty : parsedDraft;
+                                                setQtyDrafts(prev => ({ ...prev, [bottleId]: String(cur - 1) }));
+                                            }}
+                                            aria-label={`Smanji ${product.name}`}
+                                            className="w-8 h-8 shrink-0 rounded-lg bg-white/5 border border-white/10 flex items-center justify-center text-gray-400 hover:text-white hover:border-white/20 transition-colors"
+                                        >
+                                            <Minus size={14} />
+                                        </button>
+                                        <input
+                                            type="number"
+                                            value={draft}
+                                            onChange={(e) => setQtyDrafts(prev => ({ ...prev, [bottleId]: e.target.value }))}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter' && isDirty) handleSaveExactQuantity(bottleId);
+                                            }}
+                                            aria-label={`Tačan broj bočica za ${product.name}`}
+                                            className="w-full min-w-0 h-8 bg-black/50 border border-white/10 rounded-lg px-2 text-center text-sm font-bold text-white focus:outline-none focus:border-primary"
+                                        />
+                                        <button
+                                            type="button"
+                                            disabled={isSaving}
+                                            onClick={() => {
+                                                const cur = Number.isNaN(parsedDraft) ? qty : parsedDraft;
+                                                setQtyDrafts(prev => ({ ...prev, [bottleId]: String(cur + 1) }));
+                                            }}
+                                            aria-label={`Povećaj ${product.name}`}
+                                            className="w-8 h-8 shrink-0 rounded-lg bg-white/5 border border-white/10 flex items-center justify-center text-gray-400 hover:text-white hover:border-white/20 transition-colors"
+                                        >
+                                            <Plus size={14} />
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={!isDirty || isSaving}
+                                            onClick={() => handleSaveExactQuantity(bottleId)}
+                                            className={`h-8 px-2.5 shrink-0 rounded-lg text-xs font-bold transition-all ${
+                                                isDirty
+                                                    ? 'bg-primary hover:bg-red-700 text-white'
+                                                    : 'bg-white/5 text-gray-600 cursor-default'
+                                            }`}
+                                        >
+                                            {isSaving ? <Loader2 size={13} className="animate-spin" /> : 'Sačuvaj'}
+                                        </button>
+                                    </div>
+
+                                    {/* Brzo dodavanje nove šarže */}
+                                    <div className="flex items-center gap-1.5">
+                                        <input
+                                            type="number"
+                                            min="1"
+                                            placeholder="+ nova šarža"
+                                            value={batchInputs[bottleId]}
+                                            onChange={(e) => setBatchInputs(prev => ({ ...prev, [bottleId]: e.target.value }))}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter' && batchInputs[bottleId]) handleAddBatch(bottleId);
+                                            }}
+                                            aria-label={`Dodaj novu šaržu za ${product.name}`}
+                                            className="w-full min-w-0 h-8 bg-white/[0.02] border border-white/10 rounded-lg px-2.5 text-xs text-white placeholder:text-gray-600 focus:outline-none focus:border-green-500/60"
+                                        />
+                                        <button
+                                            type="button"
+                                            disabled={!batchInputs[bottleId] || isSaving}
+                                            onClick={() => handleAddBatch(bottleId)}
+                                            className="h-8 px-2.5 shrink-0 rounded-lg text-xs font-bold bg-green-500/15 border border-green-500/30 text-green-300 hover:bg-green-500/25 disabled:opacity-40 disabled:cursor-default transition-colors"
+                                        >
+                                            + Dodaj
+                                        </button>
+                                    </div>
                                 </div>
                             );
                         })}
@@ -414,6 +783,8 @@ export default function AdminDashboard() {
                         filteredOrders.map(order => {
                             const isExpanded = expandedOrder === order.id;
                             const statusCfg = STATUS_CONFIG[order.status] || STATUS_CONFIG.pending;
+                            const bottles = orderBottles(order.items);
+                            const bottleSummary = formatBottleDelta(bottles, '×');
 
                             return (
                                 <div
@@ -514,6 +885,23 @@ export default function AdminDashboard() {
                                                         <span className="text-gray-400 text-sm font-medium">Ukupno:</span>
                                                         <span className="font-black text-lg">{formatPrice(order.total_amount)} <span className="text-xs font-normal text-gray-500">RSD</span></span>
                                                     </div>
+                                                    {bottleSummary && (
+                                                        <div className="bg-white/[0.02] border border-white/5 rounded-lg p-2.5 text-xs space-y-1">
+                                                            <p className="text-gray-300">
+                                                                <span className="text-gray-500">Za pakovanje:</span> {bottleSummary}
+                                                            </p>
+                                                            {order.stock_deducted_at ? (
+                                                                <p className="text-green-400 flex items-center gap-1">
+                                                                    <Check size={12} />
+                                                                    Skinuto sa lagera
+                                                                </p>
+                                                            ) : order.status !== 'cancelled' ? (
+                                                                <p className="text-gray-500">
+                                                                    Skida se sa lagera kad označiš „Poslata“
+                                                                </p>
+                                                            ) : null}
+                                                        </div>
+                                                    )}
                                                 </div>
 
                                                 {/* Status Management */}
@@ -524,23 +912,33 @@ export default function AdminDashboard() {
                                                             const cfg = STATUS_CONFIG[status];
                                                             const isActive = order.status === status;
                                                             const isUpdating = updatingStatus === order.id;
+                                                            const willDeduct = !order.stock_deducted_at && (status === 'shipped' || status === 'delivered');
+                                                            const willRestore = !!order.stock_deducted_at && (status === 'pending' || status === 'confirmed' || status === 'cancelled');
 
                                                             return (
                                                                 <button
                                                                     key={status}
                                                                     onClick={() => !isActive && handleStatusUpdate(order.id, status)}
                                                                     disabled={isActive || isUpdating}
-                                                                    className={`w-full text-left px-4 py-2.5 rounded-xl text-sm font-medium transition-all border flex items-center gap-2 ${isActive
+                                                                    className={`w-full text-left px-4 py-2.5 rounded-xl text-sm font-medium transition-all border flex items-center justify-between gap-2 ${isActive
                                                                         ? `${cfg.bg} ${cfg.color}`
                                                                         : 'bg-white/[0.02] border-white/5 text-gray-500 hover:text-white hover:border-white/15 cursor-pointer'
                                                                         } disabled:cursor-default`}
                                                                 >
-                                                                    {isUpdating && !isActive ? (
-                                                                        <Loader2 size={14} className="animate-spin" />
-                                                                    ) : (
-                                                                        <div className={`w-2 h-2 rounded-full ${isActive ? cfg.color.replace('text-', 'bg-') : 'bg-gray-700'}`} />
+                                                                    <span className="flex items-center gap-2">
+                                                                        {isUpdating && !isActive ? (
+                                                                            <Loader2 size={14} className="animate-spin" />
+                                                                        ) : (
+                                                                            <div className={`w-2 h-2 rounded-full ${isActive ? cfg.color.replace('text-', 'bg-') : 'bg-gray-700'}`} />
+                                                                        )}
+                                                                        {cfg.label}
+                                                                    </span>
+                                                                    {!isActive && willDeduct && (
+                                                                        <span className="text-[11px] text-purple-300/80">− lager</span>
                                                                     )}
-                                                                    {cfg.label}
+                                                                    {!isActive && willRestore && (
+                                                                        <span className="text-[11px] text-green-300/80">+ vraća lager</span>
+                                                                    )}
                                                                 </button>
                                                             );
                                                         })}

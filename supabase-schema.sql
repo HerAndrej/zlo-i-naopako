@@ -211,3 +211,160 @@ ALTER TABLE orders
 -- Kad je server javio Meti Purchase za porudžbinu (/api/orders/meta); NULL = nije slato.
 ALTER TABLE orders
   ADD COLUMN IF NOT EXISTS meta_capi_at TIMESTAMPTZ;
+
+-- 12. LAGER BOČICA I AUTOMATSKO ODUZIMANJE PRI SLANJU
+-- ============================================================
+-- Količina fizičkih bočica na stanju (smokisa, congo, bafalo); trio se računa kao min(smokisa, congo, bafalo).
+ALTER TABLE product_stock
+  ADD COLUMN IF NOT EXISTS quantity INTEGER NOT NULL DEFAULT 0;
+
+-- Kad su bočice za porudžbinu skinute sa lagera (sprečava duplo oduzimanje između shipped i delivered).
+ALTER TABLE orders
+  ADD COLUMN IF NOT EXISTS stock_deducted_at TIMESTAMPTZ;
+
+-- Stare već poslate/isporučene porudžbine označavamo kao već razdužene da naknadna promena u delivered ne skida novi lager.
+UPDATE orders
+SET stock_deducted_at = COALESCE(updated_at, created_at, NOW())
+WHERE status IN ('shipped', 'delivered')
+  AND stock_deducted_at IS NULL;
+
+-- Atomska promena statusa porudžbine + razduživanje/vraćanje bočica sa lagera.
+CREATE OR REPLACE FUNCTION update_order_status_with_stock(
+  p_order_id UUID,
+  p_new_status TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_old_status TEXT;
+  v_deducted_at TIMESTAMPTZ;
+  v_smokisa INTEGER := 0;
+  v_congo INTEGER := 0;
+  v_bafalo INTEGER := 0;
+  v_stock_action TEXT := 'none';
+  v_new_deducted_at TIMESTAMPTZ;
+BEGIN
+  IF NOT is_admin() THEN
+    RAISE EXCEPTION 'Unauthorized';
+  END IF;
+
+  IF p_new_status NOT IN ('pending', 'confirmed', 'shipped', 'delivered', 'cancelled') THEN
+    RAISE EXCEPTION 'Invalid status: %', p_new_status;
+  END IF;
+
+  SELECT status, stock_deducted_at
+  INTO v_old_status, v_deducted_at
+  FROM orders
+  WHERE id = p_order_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Order not found';
+  END IF;
+
+  -- Izračunaj koliko fizičkih bočica troši porudžbina (Trio = po 1 od sva tri sosa)
+  SELECT
+    COALESCE(SUM(CASE WHEN product_id IN ('smokisa', 'trio') THEN quantity ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN product_id IN ('congo', 'trio') THEN quantity ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN product_id IN ('bafalo', 'trio') THEN quantity ELSE 0 END), 0)
+  INTO v_smokisa, v_congo, v_bafalo
+  FROM order_items
+  WHERE order_id = p_order_id;
+
+  v_new_deducted_at := v_deducted_at;
+
+  -- Slanje/isporuka porudžbine koja još nije skinuta sa lagera -> oduzmi bočice
+  IF p_new_status IN ('shipped', 'delivered') AND v_deducted_at IS NULL THEN
+    INSERT INTO product_stock (product_id, in_stock, quantity) VALUES
+      ('smokisa', TRUE, 0), ('congo', TRUE, 0), ('bafalo', TRUE, 0)
+    ON CONFLICT (product_id) DO NOTHING;
+
+    IF v_smokisa > 0 THEN
+      UPDATE product_stock SET quantity = quantity - v_smokisa WHERE product_id = 'smokisa';
+    END IF;
+    IF v_congo > 0 THEN
+      UPDATE product_stock SET quantity = quantity - v_congo WHERE product_id = 'congo';
+    END IF;
+    IF v_bafalo > 0 THEN
+      UPDATE product_stock SET quantity = quantity - v_bafalo WHERE product_id = 'bafalo';
+    END IF;
+
+    v_new_deducted_at := NOW();
+    v_stock_action := 'deducted';
+
+  -- Vraćanje na pending/confirmed ili otkazivanje nakon što je bilo skinuto -> vrati bočice
+  ELSIF p_new_status IN ('pending', 'confirmed', 'cancelled') AND v_deducted_at IS NOT NULL THEN
+    INSERT INTO product_stock (product_id, in_stock, quantity) VALUES
+      ('smokisa', TRUE, 0), ('congo', TRUE, 0), ('bafalo', TRUE, 0)
+    ON CONFLICT (product_id) DO NOTHING;
+
+    IF v_smokisa > 0 THEN
+      UPDATE product_stock SET quantity = quantity + v_smokisa WHERE product_id = 'smokisa';
+    END IF;
+    IF v_congo > 0 THEN
+      UPDATE product_stock SET quantity = quantity + v_congo WHERE product_id = 'congo';
+    END IF;
+    IF v_bafalo > 0 THEN
+      UPDATE product_stock SET quantity = quantity + v_bafalo WHERE product_id = 'bafalo';
+    END IF;
+
+    v_new_deducted_at := NULL;
+    v_stock_action := 'restored';
+  END IF;
+
+  UPDATE orders
+  SET status = p_new_status,
+      stock_deducted_at = v_new_deducted_at
+  WHERE id = p_order_id;
+
+  RETURN jsonb_build_object(
+    'order_id', p_order_id,
+    'status', p_new_status,
+    'stock_deducted_at', v_new_deducted_at,
+    'stock_action', v_stock_action,
+    'bottles', jsonb_build_object(
+      'smokisa', v_smokisa,
+      'congo', v_congo,
+      'bafalo', v_bafalo
+    )
+  );
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION update_order_status_with_stock(UUID, TEXT) TO authenticated;
+
+-- Atomsko dodavanje ili oduzimanje bočica (npr. nova šarža +50).
+CREATE OR REPLACE FUNCTION adjust_product_stock(
+  p_product_id TEXT,
+  p_delta INTEGER
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_new_qty INTEGER;
+BEGIN
+  IF NOT is_admin() THEN
+    RAISE EXCEPTION 'Unauthorized';
+  END IF;
+
+  IF p_product_id NOT IN ('smokisa', 'congo', 'bafalo') THEN
+    RAISE EXCEPTION 'Invalid product_id: %', p_product_id;
+  END IF;
+
+  INSERT INTO product_stock (product_id, in_stock, quantity)
+  VALUES (p_product_id, TRUE, p_delta)
+  ON CONFLICT (product_id) DO UPDATE
+    SET quantity = product_stock.quantity + p_delta
+  RETURNING quantity INTO v_new_qty;
+
+  RETURN v_new_qty;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION adjust_product_stock(TEXT, INTEGER) TO authenticated;

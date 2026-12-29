@@ -18,6 +18,7 @@ const SAUCES = {
         image: '/sosevi/smokisa.webp',
         heat: 3,
         bestWith: 'burger, krompiriće, sendviče, jaja, roštilj.',
+        volume: '120 ml',
         price: 750
     },
     congo: {
@@ -30,6 +31,7 @@ const SAUCES = {
         image: '/sosevi/congo.webp',
         heat: 3,
         bestWith: 'tacos, piletinu, pizzu, testeninu, grilovano povrće.',
+        volume: '120 ml',
         price: 800
     },
     bafalo: {
@@ -42,6 +44,7 @@ const SAUCES = {
         image: '/sosevi/bafalo.webp',
         heat: 2,
         bestWith: 'pileća krilca, burger, onion rings, pržene krompiriće, sendviče.',
+        volume: '120 ml',
         price: 850
     },
     trio: {
@@ -252,11 +255,16 @@ export default function Sauces({ onSauceChange }: SaucesProps) {
 
                         {/* Cena i dugme: na telefonu odmah ispod imena (kupac iz reklame ih vidi bez skrolovanja), na računaru na kraju */}
                         <div className="order-3 md:order-5 mb-6 md:mb-0">
-                            <div className="flex items-baseline flex-wrap gap-x-3 mb-3 md:mb-4">
+                            <div className="flex items-center flex-wrap gap-x-3 gap-y-1.5 mb-3 md:mb-4">
                                 {'oldPrice' in sauce && (
                                     <span className="text-gray-500 line-through text-base">{sauce.oldPrice.toLocaleString('sr-RS')} RSD</span>
                                 )}
                                 <span className="text-2xl md:text-3xl font-bold">{sauce.price.toLocaleString('sr-RS')} <span className="text-sm font-normal text-gray-500">RSD</span></span>
+                                {'volume' in sauce && (
+                                    <span className="text-sm font-semibold text-gray-200 bg-white/10 border border-white/15 px-2.5 py-0.5 rounded-full">
+                                        {sauce.volume}
+                                    </span>
+                                )}
                                 {!inStock && (
                                     <span className="text-xs font-bold text-amber-400 uppercase tracking-widest">Rok isporuke 7 dana · {isTrio ? 'sosevi se prave' : 'sos se pravi'}</span>
                                 )}
