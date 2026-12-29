@@ -3,9 +3,10 @@
 
 import { useState, useEffect, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { LucideFlame, X } from 'lucide-react';
+import { LucideFlame, CalendarClock, X } from 'lucide-react';
 import { useScrollReveal } from '@/hooks/useScrollReveal';
 import { useCart } from '@/context/CartContext';
+import { usePraznicnoObavestenje, PRAZNIK_NASLOV, PRAZNIK_TEKST } from '@/lib/praznici';
 
 const SAUCES = {
     smokisa: {
@@ -138,6 +139,7 @@ export default function Sauces({ onSauceChange }: SaucesProps) {
     const sauce = SAUCES[activeSauce];
     const isTrio = activeSauce === 'trio';
     const inStock = isInStock(sauce.id);
+    const praznici = usePraznicnoObavestenje();
 
     return (
         <section
@@ -286,6 +288,14 @@ export default function Sauces({ onSauceChange }: SaucesProps) {
                                 {isTrio ? 'Naruči Sve' : 'Dodaj u korpu'}
                                 <span className="text-xl transition-transform group-hover:translate-x-1">→</span>
                             </button>
+                            {praznici && (
+                                <div className="mt-3.5 flex items-start gap-2.5 rounded-xl bg-amber-500/10 border border-amber-400/30 px-3.5 py-2.5 text-left">
+                                    <CalendarClock size={16} className="text-amber-400 shrink-0 mt-0.5" />
+                                    <p className="text-xs md:text-sm text-amber-100/90 leading-snug">
+                                        <strong className="text-amber-300">{PRAZNIK_NASLOV}.</strong> {PRAZNIK_TEKST}
+                                    </p>
+                                </div>
+                            )}
                         </div>
                     </div>
                 </div>

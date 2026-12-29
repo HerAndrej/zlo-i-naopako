@@ -1,9 +1,12 @@
 "use client";
 
 import { useScrollReveal } from '@/hooks/useScrollReveal';
+import { CalendarClock } from 'lucide-react';
+import { usePraznicnoObavestenje, PRAZNIK_NASLOV, PRAZNIK_TEKST } from '@/lib/praznici';
 
 export default function Hero() {
     const { ref: sectionRef, isVisible } = useScrollReveal({ threshold: 0.1 });
+    const praznici = usePraznicnoObavestenje();
 
     return (
         <section
@@ -39,6 +42,15 @@ export default function Hero() {
                         <span className="inline-block transition-transform group-hover:translate-x-1 ml-2">→</span>
                     </a>
                 </div>
+
+                {praznici && (
+                    <div className="mt-6 inline-flex items-start gap-2.5 rounded-xl bg-amber-500/10 border border-amber-400/30 px-4 py-3 text-left max-w-md mx-auto md:mx-0">
+                        <CalendarClock size={18} className="text-amber-400 shrink-0 mt-0.5" />
+                        <p className="text-xs md:text-sm text-amber-100/90 leading-snug">
+                            <strong className="text-amber-300">{PRAZNIK_NASLOV}.</strong> {PRAZNIK_TEKST}
+                        </p>
+                    </div>
+                )}
             </div>
 
             {/* Hero Image */}

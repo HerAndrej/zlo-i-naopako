@@ -1,12 +1,13 @@
 "use client";
 
-import { X, Check, Minus, Plus, Trash2, ShoppingCart, ArrowLeft, Loader2 } from 'lucide-react';
+import { X, Check, Minus, Plus, Trash2, ShoppingCart, ArrowLeft, Loader2, CalendarClock } from 'lucide-react';
 import { useState, useEffect } from 'react';
 import { useCart } from '@/context/CartContext';
 import { supabase } from '@/lib/supabase';
 import { PRODUCTS } from '@/lib/products';
 import { pratiDogadjaj } from '@/lib/meta';
 import { izvorPorudzbine } from '@/lib/izvor';
+import { usePraznicnoObavestenje, PRAZNIK_NASLOV, PRAZNIK_TEKST } from '@/lib/praznici';
 
 export default function CheckoutModal() {
     const { items, isOpen, closeCart, removeFromCart, updateQuantity, clearCart, totalPrice, addToCart, isInStock, refreshStock } = useCart();
@@ -20,6 +21,8 @@ export default function CheckoutModal() {
         city: '',
         phone: '',
     });
+
+    const praznici = usePraznicnoObavestenje();
 
     // Reset to cart step when opened
     useEffect(() => {
@@ -281,6 +284,14 @@ export default function CheckoutModal() {
 
                                         {/* Actions */}
                                         <div className="flex flex-col gap-3">
+                                            {praznici && (
+                                                <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/10 border border-amber-400/30 px-3.5 py-2.5 text-left">
+                                                    <CalendarClock size={16} className="text-amber-400 shrink-0 mt-0.5" />
+                                                    <p className="text-xs text-amber-100/90 leading-snug">
+                                                        <strong className="text-amber-300">{PRAZNIK_NASLOV}.</strong> {PRAZNIK_TEKST}
+                                                    </p>
+                                                </div>
+                                            )}
                                             {imaSosKojiSePravi && (
                                                 <p className="text-amber-400 text-sm text-center">
                                                     Sosevi se upravo prave, pa je rok isporuke 7 dana.
@@ -400,6 +411,15 @@ export default function CheckoutModal() {
                                     </p>
                                 </div>
 
+                                {praznici && (
+                                    <div className="flex items-start gap-2.5 rounded-xl bg-amber-500/10 border border-amber-400/30 p-3.5">
+                                        <CalendarClock size={16} className="text-amber-400 shrink-0 mt-0.5" />
+                                        <p className="text-xs text-amber-100/90 leading-relaxed">
+                                            <strong className="text-amber-300">{PRAZNIK_NASLOV}.</strong> {PRAZNIK_TEKST}
+                                        </p>
+                                    </div>
+                                )}
+
                                 <button
                                     type="submit"
                                     disabled={isSubmitting}
@@ -425,9 +445,14 @@ export default function CheckoutModal() {
                                 <Check size={40} className="text-green-500" />
                             </div>
                             <h3 className="text-3xl font-black text-white mb-4">Hvala, {formData.name.split(' ')[0]}!</h3>
-                            <p className="text-gray-400 mb-8 max-w-xs mx-auto">
+                            <p className="text-gray-400 mb-6 max-w-xs mx-auto">
                                 Tvoja narudžbina je primljena. Spremi nepca, nevolja stiže uskoro.
                             </p>
+                            {praznici && (
+                                <p className="text-xs text-amber-300/90 bg-amber-500/10 border border-amber-400/30 rounded-xl px-4 py-2.5 mb-8 max-w-sm mx-auto leading-relaxed">
+                                    <strong>{PRAZNIK_NASLOV}.</strong> {PRAZNIK_TEKST}
+                                </p>
+                            )}
                             <button
                                 onClick={closeCart}
                                 className="bg-white text-black font-bold py-3 px-8 rounded-full hover:bg-gray-200 transition-colors"
